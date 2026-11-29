@@ -9,6 +9,16 @@
 
 ## 识别效果展示
 
+### 流水线动态演示
+
+<p align="center">
+  <img src="output/demo_pipeline.gif" alt="水表识别流水线动态演示" width="360" />
+</p>
+
+<p align="center">
+  <a href="output/demo_pipeline.mp4">▶️ 查看完整高清演示视频（MP4，30fps）</a>
+</p>
+
 对标准测试图 `images/sample_meter.jpg`（真值 `01731.1800 m³`）的识别结果与 6 步处理过程：
 
 | 最终标注结果 | 六步处理过程拆解 |
@@ -86,12 +96,18 @@ python water_meter_recognizer.py images/sample_meter_A_dark.jpg -o output/test_A
 ```text
 water_meter_recognition/
 ├── water_meter_recognizer.py       # 主识别程序（v2.1 完整流水线）
+├── ablation_study.py               # v2.1 模块消融实验脚本
+├── versions/                       # 历史版本归档
+│   ├── water_meter_recognizer_v1.py
+│   └── water_meter_recognizer_v2.py
 ├── README.md                       # 项目说明与评测对比
 ├── requirements.txt                # Python 依赖列表
 ├── OpenCV_Guide.md                 # OpenCV 学习笔记
 ├── test_opencv.py / test_opencv2.py# 本地 OpenCV 环境测试脚本
 ├── images/                         # 测试图片集（原图 + A/B/C/D 困难场景）
-└── output/                         # 识别结果图与结构化 JSON
+└── output/                         # 识别结果图、演示视频与结构化 JSON
+    ├── demo_pipeline.mp4           # 完整高清流水线演示视频
+    ├── demo_pipeline.gif           # README 内嵌预览动图
     ├── test_A_dark/
     ├── test_B_glare/
     ├── test_C_fog/
