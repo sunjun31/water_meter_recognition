@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-水表读数识别程序（传统 OpenCV 图像处理方法）
+水表读数识别程序（传统 OpenCV 图像处理方法 v2）
 ================================================
 适用表型：5 位字轮整数 + 4 个红色指针小数（×0.1 / ×0.01 / ×0.001 / ×0.0001）
 功能流程：
-    第 1 步：读取图像，利用蓝色外壳与凸包差分定位圆形表盘区域
-    第 2 步：定位上方字轮矩形框，测量表盘倾角并做仿射旋转矫正（把表盘摆正）
-    第 3 步：在 HSV + Lab 颜色空间提取 4 个红色指针，按从右到左匹配倍率
-    第 4 步：对每个指针做“距离变换”找中心圆心、“最远轮廓点”找针尖，求顺时针角度
+    第 0 步：统一短边缩放 + Lab 亮度自适应 Gamma & CLAHE 光照均衡（应对暗光/强反光/起雾/阴影）
+    第 1 步：利用蓝色外壳与凸包差分定位圆形表盘，并通过距离变换求最大内切圆（免疫外圈反光凸起）
+    第 2 步：内圆掩膜屏蔽外圈黑环，融合 Otsu / 自适应阈值 / 黑帽三种候选定位字轮框，裁边并旋转矫正
+    第 3 步：在 HSV + Lab 颜色空间提取 4 个红色指针，结合几何滤波排除反光杂斑，按从右到左匹配倍率
+    第 4 步：对每个指针做“距离变换”找亚像素圆心、“最远轮廓点”找针尖，求顺时针角度
     第 5 步：从低位到高位做“级联进位校正”，把指针角度转为准确小数
-    第 6 步：对字轮区域做“黑帽运算”提取黑色数字笔画，再用多字体模板匹配识别 5 位整数
+    第 6 步：对字轮区域做局部 CLAHE + 锐化 + 黑帽运算提取笔画，再用多字体模板匹配识别 5 位整数
     第 7 步：合并“整数 + 小数”输出最终吨数（m³），并绘制过程可视化图与最终标注图
 
 运行示例：
@@ -153,30 +154,76 @@ def draw_cn_text(
 
 
 # ==============================================================================
+# 第 0 步：分辨率归一化 & 自适应光照均衡（v2 核心鲁棒性增强）
+# ==============================================================================
+
+def resize_to_working_scale(img_bgr: np.ndarray, target_short: int = 480) -> np.ndarray:
+    """
+    将输入图像按等比例缩放到标准工作分辨率（默认短边 480 px），
+    使形态学核尺寸与面积阈值对不同手机分辨率（如 4000×3000 或 380×510）完全自适应。
+    """
+    h, w = img_bgr.shape[:2]
+    short = min(h, w)
+    if abs(short - target_short) < 20:
+        return img_bgr.copy()
+    scale = target_short / float(short)
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    return cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=interp)
+
+
+def normalize_illumination(img_bgr: np.ndarray) -> np.ndarray:
+    """
+    在 Lab 颜色空间的亮度通道 (L) 上执行“自适应 Gamma 校正 + CLAHE 局部直方图均衡”：
+      - 暗光图（中位亮度 < 105）：自动拉高暗部细节（如暗光下隐藏的蓝色外壳与红色指针）；
+      - 过曝图（中位亮度 > 170）：适度压低高光、恢复反光区层次；
+      - CLAHE 局部均衡：拉平局部阴影（如网格影）并增强雾气下的文字对比度；
+      - 保留 a/b 色度通道不变，避免颜色偏移影响蓝壳与红针分割。
+    """
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    med = float(np.median(l_ch))
+
+    if med < 105.0:
+        gamma = float(np.clip(np.log(135.0 / 255.0) / np.log(max(med, 8.0) / 255.0), 0.35, 1.0))
+        lut = np.array([np.clip(((i / 255.0) ** gamma) * 255.0, 0, 255) for i in range(256)], dtype=np.uint8)
+        l_ch = cv2.LUT(l_ch, lut)
+    elif med > 170.0:
+        gamma = float(np.clip(np.log(140.0 / 255.0) / np.log(min(med, 248.0) / 255.0), 1.0, 2.2))
+        lut = np.array([np.clip(((i / 255.0) ** gamma) * 255.0, 0, 255) for i in range(256)], dtype=np.uint8)
+        l_ch = cv2.LUT(l_ch, lut)
+
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_ch)
+    return cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+
+
+# ==============================================================================
 # 第 1 步：定位圆形表盘区域
 # ==============================================================================
 
 def detect_dial_region(img_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[float, float], float, np.ndarray]:
     """
-    定位水表圆形表盘区域。
-    原理（通俗版）：
-        1. 把图片转到 HSV 颜色空间，挑出蓝色的水表外壳（blue_mask）。
-        2. 给蓝色外壳画一个“橡皮筋紧绷外框”（凸包 convexHull），把整个表包住。
-        3. 用“凸包区域”减去“蓝色外壳”，中间空出来的那个最大圆形区域就是表盘！
+    定位水表圆形表盘区域（建议传入光照均衡后的图像）。
+    原理（v2 升级）：
+        1. 在 HSV 空间提取蓝色外壳，使用与图像短边成比例的闭/开运算核修整轮廓。
+        2. 用“外壳凸包 - 蓝色外壳”挖出表盘空洞。
+        3. 用“欧氏距离变换”求表盘的最大内切圆心与内切半径，避免外壳局部反光缺口把圆心拉偏。
     返回：
         dial_cnt   : 表盘轮廓
-        (dcx, dcy) : 表盘中心坐标
-        dr         : 表盘近似半径
+        (dcx, dcy) : 表盘最大内切圆中心坐标
+        dr         : 表盘最大内切圆半径
         blue_mask  : 蓝色外壳掩膜（用于过程可视化）
     """
     h, w = img_bgr.shape[:2]
+    short = min(h, w)
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
 
-    # 1. 提取蓝色外壳（OpenCV 中 H 色相范围是 0~180，蓝色大致在 85~125）
-    blue_mask = cv2.inRange(hsv, (85, 60, 60), (125, 255, 255))
+    # 1. 提取蓝色外壳（放宽暗部 V 阈值至 45，提升暗光鲁棒性）
+    blue_mask = cv2.inRange(hsv, (85, 55, 45), (125, 255, 255))
 
-    # 闭运算（先膨胀再腐蚀）：填平蓝色外壳上的小反光孔洞
-    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    # 动态比例核尺寸：闭运算填补反光孔洞
+    k_close = max(7, int(round(short * 0.035)) | 1)
+    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
     blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, kernel_close)
 
     cnts, _ = cv2.findContours(blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -188,36 +235,41 @@ def detect_dial_region(img_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[float, fl
         cv2.drawContours(hull_mask, [hull], -1, 255, -1)
 
         inner = cv2.subtract(hull_mask, blue_mask)
-        # 开运算（先腐蚀再膨胀）：去掉边缘毛刺和细缝
-        kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+        # 开运算去掉边缘细缝与毛刺
+        k_open = max(9, int(round(short * 0.048)) | 1)
+        kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open))
         inner = cv2.morphologyEx(inner, cv2.MORPH_OPEN, kernel_open)
 
         icnts, _ = cv2.findContours(inner, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if icnts:
             dial_cnt = max(icnts, key=cv2.contourArea)
             if cv2.contourArea(dial_cnt) > 0.10 * h * w:
-                (_, _), dr = cv2.minEnclosingCircle(dial_cnt)
-                M = cv2.moments(dial_cnt)
-                dcx = M["m10"] / (M["m00"] + 1e-6)
-                dcy = M["m01"] / (M["m00"] + 1e-6)
-                return dial_cnt, (dcx, dcy), float(dr), blue_mask
+                # 3. 距离变换求最大内切圆：对表壳局部反光豁口/耳翼免疫
+                dial_mask = np.zeros((h, w), dtype=np.uint8)
+                cv2.drawContours(dial_mask, [dial_cnt], -1, 255, -1)
+                dt = cv2.distanceTransform(dial_mask, cv2.DIST_L2, 5)
+                dr = float(dt.max())
+                py, px = np.where(dt >= dr * 0.96)
+                dcx = float(np.mean(px))
+                dcy = float(np.mean(py))
+                return dial_cnt, (dcx, dcy), dr, blue_mask
 
-    # 兜底方案：如果以后换了非蓝色外壳水表，用霍夫圆检测或默认中心圆
+    # 兜底方案：非蓝色外壳水表时使用霍夫圆检测或默认中心圆
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     circles = cv2.HoughCircles(
         cv2.GaussianBlur(gray, (9, 9), 2),
         cv2.HOUGH_GRADIENT,
         dp=1.2,
-        minDist=min(h, w) // 2,
+        minDist=short // 2,
         param1=100,
         param2=50,
-        minRadius=int(min(h, w) * 0.30),
-        maxRadius=int(min(h, w) * 0.55),
+        minRadius=int(short * 0.30),
+        maxRadius=int(short * 0.55),
     )
     if circles is not None:
         cx, cy, r = circles[0][0]
     else:
-        cx, cy, r = w / 2.0, h / 2.0, min(h, w) * 0.42
+        cx, cy, r = w / 2.0, h / 2.0, short * 0.42
 
     fallback_mask = np.zeros((h, w), dtype=np.uint8)
     cv2.circle(fallback_mask, (int(cx), int(cy)), int(r), 255, -1)
@@ -230,90 +282,190 @@ def detect_dial_region(img_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[float, fl
 # ==============================================================================
 
 def detect_roller_box_and_deskew(
-    img_bgr: np.ndarray,
+    orig_bgr: np.ndarray,
+    enh_bgr: np.ndarray,
     dial_cnt: np.ndarray,
     dial_center: Tuple[float, float],
     dial_radius: float,
-) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int], float]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int, int, int], float]:
     """
-    在表盘上半区找到深灰色的长方形“字轮窗口”，测出它的倾斜角度，
-    然后用仿射变换把整张图反向旋转摆正，保证所有小表盘的 0 刻度朝正上方。
+    在表盘内切圆上半区定位 5 位字轮窗口，测出倾斜角度并对原图和增强图同步做仿射摆正。
+    v2 核心改进：
+        1. 用内切圆掩膜（0.84 * r）严格屏蔽外圈黑色金属环，并用表盘白底亮度填充掩膜外区域，
+           彻底消除暗光/阴影下外圈黑环与字轮框粘连的问题。
+        2. 融合三种互补候选提取方案，统一打分选优：
+           - 掩膜内 Otsu（正常光照、暗光、起雾最稳）
+           - 局部高斯自适应阈值（强反光下字轮发白时最稳）
+           - 黑帽运算 + 水平闭合（斜向网格阴影/污渍覆盖时直接聚合 5 位数字笔画）
+        3. 摆正后执行“纯白列间隙裁切”（自动切除左侧 'H' 或右侧 'm³'）与“垂直黑帽能量精裁”
+           （自动切除上方 'Qs=4.0m³/h' 文字行），确保字轮框紧贴 5 个滚轮。
     返回：
-        deskewed_bgr   : 旋转摆正后的彩色图像
-        deskewed_dial_mask : 摆正后的表盘内部掩膜（已略微内缩，避开表框阴影）
-        roller_bbox    : 摆正后字轮窗口的矩形坐标 (x, y, w, h)
-        tilt_angle     : 检出的倾斜角度（度）
+        deskewed_orig      : 摆正后的自然彩色图像（用于最终标注展示）
+        deskewed_enh       : 摆正后的光照均衡图像（用于后续指针与字轮识别）
+        deskewed_dial_mask : 摆正后的干净表盘内圆掩膜（已避开金属圈反光）
+        roller_bbox        : 精裁后水平对齐的字轮矩形坐标 (x, y, w, h)
+        tilt_angle         : 检出的倾斜角度（度）
     """
-    h, w = img_bgr.shape[:2]
+    h, w = enh_bgr.shape[:2]
     dcx, dcy = dial_center
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(enh_bgr, cv2.COLOR_BGR2GRAY)
 
-    # 1. 只在表盘上半区域搜索字轮框，缩小搜索范围、排除指针干扰
-    x0 = max(0, int(dcx - dial_radius * 0.85))
-    x1 = min(w, int(dcx + dial_radius * 0.85))
-    y0 = max(0, int(dcy - dial_radius * 0.68))
-    y1 = min(h, int(dcy - dial_radius * 0.05))
-    upper_roi = gray[y0:y1, x0:x1]
+    # 1. 生成干净的内切圆掩膜，完全避开外圈深色金属环与底部反光弧
+    inner_circle = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(inner_circle, (int(round(dcx)), int(round(dcy))), int(round(dial_radius * 0.84)), 255, -1)
 
-    # 2. 字轮窗口比周围白色表盘暗，使用 Otsu 自动阈值反色二值化提取深色凹槽
-    blur = cv2.GaussianBlur(upper_roi, (5, 5), 0)
-    _, dark_mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-    dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    x0 = max(0, int(round(dcx - dial_radius * 0.78)))
+    x1 = min(w, int(round(dcx + dial_radius * 0.78)))
+    y0 = max(0, int(round(dcy - dial_radius * 0.72)))
+    y1 = min(h, int(round(dcy - dial_radius * 0.04)))
+    roi = gray[y0:y1, x0:x1]
+    roi_mask = inner_circle[y0:y1, x0:x1]
+    rh_roi, rw_roi = roi.shape
 
-    cnts, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 用表盘内部偏亮背景色填充掩膜外像素，防止圆边界产生伪暗块
+    valid_vals = roi[roi_mask > 0]
+    fill_val = int(np.percentile(valid_vals, 75)) if len(valid_vals) > 0 else 200
+    roi_clean = roi.copy()
+    roi_clean[roi_mask == 0] = fill_val
+    blur = cv2.GaussianBlur(roi_clean, (5, 5), 0)
+
+    # 2. 生成三种互补候选掩膜
+    # 方案 A：仅基于表盘内部有效像素计算 Otsu 阈值（不受外圈黑环拉低阈值）
+    otsu_t, _ = cv2.threshold(valid_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    m_otsu = ((blur < otsu_t) & (roi_mask > 0)).astype(np.uint8) * 255
+    m_otsu = cv2.morphologyEx(m_otsu, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    m_otsu = cv2.morphologyEx(m_otsu, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+
+    # 方案 B：局部高斯自适应阈值（强反光导致字轮底色发白时仍能提炼外框与笔画）
+    blk = max(21, int(round(dial_radius * 0.35)) | 1)
+    m_adapt = cv2.adaptiveThreshold(blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, blk, 10)
+    m_adapt = cv2.bitwise_and(m_adapt, roi_mask)
+    m_adapt = cv2.morphologyEx(m_adapt, cv2.MORPH_CLOSE, np.ones((7, 9), np.uint8))
+    m_adapt = cv2.morphologyEx(m_adapt, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+
+    # 方案 C：黑帽提取细暗笔画 + 水平闭运算聚合 5 位数字（免疫大面积斜向阴影）
+    k_bh = max(13, int(round(dial_radius * 0.14)) | 1)
+    bh = cv2.morphologyEx(roi_clean, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bh, k_bh)))
+    bh[roi_mask == 0] = 0
+    bh_thr = max(18.0, float(np.percentile(bh[roi_mask > 0], 82))) if len(valid_vals) > 0 else 25.0
+    m_bh_raw = (bh >= bh_thr).astype(np.uint8) * 255
+    kw_bh1 = max(13, int(round(dial_radius * 0.085)) | 1)
+    kw_bh2 = max(17, int(round(dial_radius * 0.105)) | 1)
+    m_bh1 = cv2.morphologyEx(cv2.morphologyEx(m_bh_raw, cv2.MORPH_CLOSE, np.ones((5, kw_bh1), np.uint8)), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    m_bh2 = cv2.morphologyEx(cv2.morphologyEx(m_bh_raw, cv2.MORPH_CLOSE, np.ones((5, kw_bh2), np.uint8)), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+
+    cand_masks = [("otsu", m_otsu), ("adapt", m_adapt), ("bh1", m_bh1), ("bh2", m_bh2)]
+
+    # 3. 几何先验 + 内部垂直笔画纹理（Sobel-X）联合打分选出最佳字轮框
     best_rect = None
     best_score = -1.0
+    for mname, mask in cand_masks:
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if area < (dial_radius ** 2) * 0.04 or area > (dial_radius ** 2) * 0.45:
+                continue
+            (rx, ry), (rw, rh), rangle = cv2.minAreaRect(c)
+            if rw < rh:
+                rw, rh = rh, rw
+                rangle += 90.0
+            if rangle > 45.0:
+                rangle -= 90.0
+            elif rangle < -45.0:
+                rangle += 90.0
+            if abs(rangle) > 25.0:
+                continue
 
-    for c in cnts:
-        area = cv2.contourArea(c)
-        if area < (dial_radius ** 2) * 0.03:
-            continue
-        # 最小外接旋转矩形，可以顺带测出矩形的倾斜角
-        (rx, ry), (rw, rh), rangle = cv2.minAreaRect(c)
-        if rw < rh:
-            rw, rh = rh, rw
-            rangle += 90.0
-        # 把角度规范到 [-45°, +45°] 区间
-        if rangle > 45.0:
-            rangle -= 90.0
-        elif rangle < -45.0:
-            rangle += 90.0
+            aspect = rw / (rh + 1e-6)
+            fill_ratio = area / (rw * rh + 1e-6)
+            w_ratio = rw / dial_radius
+            h_ratio = rh / dial_radius
+            cx_global = rx + x0
+            cy_global = ry + y0
+            cx_err = abs(cx_global - dcx) / dial_radius
+            cy_rel = (dcy - cy_global) / dial_radius
 
-        aspect = rw / (rh + 1e-6)      # 宽高比：5 位字轮窗口通常在 2.0 ~ 5.5 之间
-        fill_ratio = area / (rw * rh + 1e-6)  # 矩形填充率：越接近 1 越像标准长方形
+            min_fill = 0.52 if mname.startswith("bh") else 0.58
+            if not (
+                2.2 <= aspect <= 5.2
+                and fill_ratio >= min_fill
+                and 0.55 <= w_ratio <= 1.25
+                and 0.14 <= h_ratio <= 0.40
+                and cx_err <= 0.25
+                and 0.18 <= cy_rel <= 0.62
+            ):
+                continue
 
-        if 2.0 <= aspect <= 5.5 and fill_ratio > 0.65:
-            score = area * fill_ratio
+            aspect_score = math.exp(-((aspect - 3.4) / 1.2) ** 2)
+            center_score = math.exp(-(cx_err / 0.18) ** 2)
+            bx0 = max(0, int(rx - rw * 0.45))
+            bx1 = min(rw_roi, int(rx + rw * 0.45))
+            by0 = max(0, int(ry - rh * 0.35))
+            by1 = min(rh_roi, int(ry + rh * 0.35))
+            patch = roi_clean[by0:by1, bx0:bx1]
+            if patch.size == 0:
+                continue
+            gx = cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3)
+            tex = float(np.mean(np.abs(gx)))
+
+            score = fill_ratio * aspect_score * center_score * (0.5 + min(tex, 60.0) / 40.0) * math.sqrt(area)
             if score > best_score:
                 best_score = score
-                best_rect = ((rx + x0, ry + y0), (rw, rh), rangle)
+                best_rect = ((cx_global, cy_global), (rw, rh), rangle)
 
     if best_rect is None:
         raise RuntimeError("未能在表盘上半区检测到字轮矩形窗口，请检查图片是否清晰或表盘是否完整。")
 
     (rcx, rcy), (rw, rh), tilt_angle = best_rect
 
-    # 3. 围绕表盘中心做仿射旋转，把整个表盘摆正
+    # 4. 围绕表盘中心做仿射旋转，把原图、增强图与内圆掩膜同步摆正
     rot_mat = cv2.getRotationMatrix2D((dcx, dcy), tilt_angle, 1.0)
-    deskewed_bgr = cv2.warpAffine(
-        img_bgr, rot_mat, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
-    )
+    deskewed_orig = cv2.warpAffine(orig_bgr, rot_mat, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    deskewed_enh = cv2.warpAffine(enh_bgr, rot_mat, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    deskewed_dial_mask = cv2.warpAffine(inner_circle, rot_mat, (w, h), flags=cv2.INTER_NEAREST)
 
-    # 同步旋转表盘掩膜（并内缩一点避开外圈金属环）
-    dial_mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.drawContours(dial_mask, [dial_cnt], -1, 255, -1)
-    dial_mask = cv2.erode(dial_mask, np.ones((11, 11), np.uint8))
-    deskewed_dial_mask = cv2.warpAffine(dial_mask, rot_mat, (w, h), flags=cv2.INTER_NEAREST)
-
-    # 计算字轮中心旋转后的新坐标，进而得到水平对齐的字轮外接框
     new_rc = rot_mat @ np.array([rcx, rcy, 1.0])
     bx = max(0, int(round(new_rc[0] - rw / 2.0)))
     by = max(0, int(round(new_rc[1] - rh / 2.0)))
     bw = min(w - bx, int(round(rw)))
     bh = min(h - by, int(round(rh)))
 
-    return deskewed_bgr, deskewed_dial_mask, (bx, by, bw, bh), float(tilt_angle)
+    # 5a. 水平精裁：利用列 20% 分位数识别字轮外侧的纯白表盘间隙，切除误粘连的左侧 'H' 或右侧 'm³'
+    # （字轮框内部即使强反光也有深色上下边框，因此列 p20 仍较低，不会被误切）
+    crop_enh_g = cv2.cvtColor(deskewed_enh[by:by + bh, bx:bx + bw], cv2.COLOR_BGR2GRAY)
+    col_p20 = np.percentile(crop_enh_g, 20, axis=0)
+    dial_white = float(np.percentile(valid_vals, 78)) if len(valid_vals) > 0 else 200.0
+    bright_cols = col_p20 >= dial_white * 0.82
+
+    left_cut = 0
+    for c_idx in range(min(int(bw * 0.25), bw - 1), -1, -1):
+        if bright_cols[c_idx]:
+            left_cut = c_idx + 1
+            break
+    right_cut = bw
+    for c_idx in range(max(int(bw * 0.75), 0), bw):
+        if bright_cols[c_idx]:
+            right_cut = c_idx
+            break
+    if right_cut - left_cut >= int(bw * 0.65):
+        bx += left_cut
+        bw = right_cut - left_cut
+
+    # 5b. 垂直精裁：若框高明显偏高（如包含上方 'Qs=4.0m³/h'），滑窗锁定黑帽数字能量最密集的水平带
+    expected_h = bw / 3.45
+    if bh > expected_h * 1.25:
+        crop_g = cv2.cvtColor(deskewed_enh[by:by + bh, bx:bx + bw], cv2.COLOR_BGR2GRAY)
+        kb = max(9, int(round(expected_h * 0.35)) | 1)
+        cbh = cv2.morphologyEx(crop_g, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kb, kb)))
+        row_energy = cbh[:, int(bw * 0.08):int(bw * 0.92)].mean(axis=1)
+        win_h = min(bh, int(round(expected_h * 1.10)))
+        csum = np.cumsum(np.insert(row_energy, 0, 0.0))
+        win_scores = csum[win_h:] - csum[:-win_h]
+        best_dy = int(np.argmax(win_scores))
+        by += best_dy
+        bh = win_h
+
+    return deskewed_orig, deskewed_enh, deskewed_dial_mask, (bx, by, bw, bh), float(tilt_angle)
 
 
 # ==============================================================================
@@ -321,44 +473,57 @@ def detect_roller_box_and_deskew(
 # ==============================================================================
 
 def detect_and_read_pointers(
-    deskewed_bgr: np.ndarray,
+    deskewed_enh: np.ndarray,
     dial_mask: np.ndarray,
     roller_bbox: Tuple[int, int, int, int],
+    dial_radius: float,
 ) -> Tuple[List[PointerResult], np.ndarray]:
     """
-    在摆正后的表盘图像中识别 4 个红色指针的读数。
-    核心技术：
-        1. HSV 红色掩膜 + Lab 颜色空间 a 通道联合分割，稳健提取红色指针。
-        2. 按水平坐标 X 从右到左排序，固定对应 ×0.1、×0.01、×0.001、×0.0001。
-        3. 距离变换（Distance Transform）找中心圆心，轮廓最远点簇找针尖，避免 180° 反向误判。
-        4. 从低位（×0.0001）向高位（×0.1）做级联进位校正，彻底解决“指向 1.8 误读成 2”的问题。
+    在摆正并光照均衡后的表盘图像中识别 4 个红色指针的读数。
+    v2 核心改进：
+        1. 使用 (HSV红 ∩ 宽松Lab-a) ∪ 强Lab-a 联合判据，既能保住暗光红针，又能抑制强反光产生的暖色杂斑。
+        2. 排除字轮框及其上方区域，并对候选轮廓增加“相对面积 + 长宽比 + 凸度(solidity)”几何滤波，
+           彻底剔除金属圈边缘细长反光弧。
+        3. 距离变换求亚像素圆心 + 最远轮廓点簇求针尖 + 级联进位校正。
     """
-    hsv = cv2.cvtColor(deskewed_bgr, cv2.COLOR_BGR2HSV)
-    lab = cv2.cvtColor(deskewed_bgr, cv2.COLOR_BGR2LAB)
+    hsv = cv2.cvtColor(deskewed_enh, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(deskewed_enh, cv2.COLOR_BGR2LAB)
 
-    # 1. HSV 空间中，红色跨越 0° 边界，需要把 [0, 15] 和 [165, 180] 两段合并
-    red_low = cv2.inRange(hsv, (0, 55, 40), (15, 255, 255))
-    red_high = cv2.inRange(hsv, (165, 55, 40), (180, 255, 255))
+    # 1. HSV 两段红色 + Lab a 通道联合分割（抑制暖色反光杂斑）
+    red_low = cv2.inRange(hsv, (0, 50, 35), (14, 255, 255))
+    red_high = cv2.inRange(hsv, (166, 50, 35), (180, 255, 255))
     red_hsv = cv2.bitwise_or(red_low, red_high)
 
-    # Lab 空间中 a 通道 > 140 表示明显偏红，与 HSV 取交集/并集可以进一步抑制杂色
     a_channel = lab[:, :, 1]
-    red_lab = cv2.inRange(a_channel, 142, 255)
-    red_mask = cv2.bitwise_and(cv2.bitwise_or(red_hsv, red_lab), dial_mask)
+    red_combined = cv2.bitwise_or(
+        cv2.bitwise_and(red_hsv, cv2.inRange(a_channel, 136, 255)),
+        cv2.inRange(a_channel, 152, 255),
+    )
+    red_mask = cv2.bitwise_and(red_combined, dial_mask)
 
-    # 排除字轮矩形框内部区域（防止个别红字轮干扰）
-    rx, ry, rw, rh = roller_bbox
-    red_mask[max(0, ry - 4):ry + rh + 4, max(0, rx - 4):rx + rw + 4] = 0
+    # 排除字轮框及字轮以上区域（4 个红色小数指针均位于字轮下方）
+    _, ry, _, rh = roller_bbox
+    red_mask[:ry + rh + 4, :] = 0
 
-    # 形态学去噪：先开运算去小红点，再闭运算把指针内部小高光补齐
+    # 形态学去噪：先开运算去小红点，再闭运算补齐指针表面小高光
     red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
     cnts, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    # 过滤掉面积过小的噪点，只保留面积最大的前 4 个红色区域
-    valid_cnts = [c for c in cnts if cv2.contourArea(c) >= 120]
-    valid_cnts = sorted(valid_cnts, key=cv2.contourArea, reverse=True)[:4]
+    min_area = max(80.0, (dial_radius ** 2) * 0.005)
+    valid_cnts = []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        _, _, bw, bh = cv2.boundingRect(c)
+        aspect = max(bw, bh) / (min(bw, bh) + 1e-6)
+        solidity = area / (cv2.contourArea(cv2.convexHull(c)) + 1e-6)
+        if aspect > 2.6 or solidity < 0.50:
+            continue
+        valid_cnts.append(c)
 
+    valid_cnts = sorted(valid_cnts, key=cv2.contourArea, reverse=True)[:4]
     if len(valid_cnts) != 4:
         raise RuntimeError(f"检测到 {len(valid_cnts)} 个红色指针区域（预期为 4 个），请检查光照或红色阈值。")
 
@@ -379,26 +544,25 @@ def detect_and_read_pointers(
         shifted_cnt = cnt - np.array([[[x - pad, y - pad]]])
         cv2.drawContours(sub_mask, [shifted_cnt], -1, 255, -1)
 
-        # 3a. 欧氏距离变换：每个前景像素记录到最近边界的距离，最大值处就是指针圆盘正中心！
+        # 3a. 欧氏距离变换求亚像素圆心
         dt = cv2.distanceTransform(sub_mask, cv2.DIST_L2, 5)
         max_dist = float(dt.max())
-        # 取峰值附近 (>= 95% 最大值) 做加权质心，得到亚像素级圆心，比单个整数像素更准
         peak_y, peak_x = np.where(dt >= max_dist * 0.95)
         weights = dt[peak_y, peak_x]
         cx = x - pad + float(np.sum(peak_x * weights) / np.sum(weights))
         cy = y - pad + float(np.sum(peak_y * weights) / np.sum(weights))
 
-        # 3b. 找针尖：轮廓上距离圆心最远的若干点的平均位置，能消除单个锯齿像素抖动
+        # 3b. 最远轮廓点簇平均求针尖
         pts = cnt.reshape(-1, 2).astype(np.float64)
         dists = np.linalg.norm(pts - np.array([cx, cy]), axis=1)
         top_k = max(3, min(7, len(pts) // 15))
         far_pts = pts[np.argsort(dists)[-top_k:]]
         tx, ty = float(far_pts[:, 0].mean()), float(far_pts[:, 1].mean())
 
-        # 3c. 计算向量 (cx, cy) -> (tx, ty) 相对正上方 (0, -1) 的顺时针夹角
+        # 3c. 相对 12 点钟方向 (0, -1) 的顺时针夹角
         vx, vy = tx - cx, ty - cy
         angle_deg = math.degrees(math.atan2(vx, -vy)) % 360.0
-        raw_val = angle_deg / 36.0  # 一圈 360° 共 10 格，每格 36°
+        raw_val = angle_deg / 36.0
 
         raw_pointers.append(
             PointerResult(
@@ -409,14 +573,12 @@ def detect_and_read_pointers(
                 hub_radius=max_dist,
                 angle_deg=angle_deg,
                 raw_value=raw_val,
-                digit=0,  # 下一步做级联校正后填入
+                digit=0,
                 bbox=(x, y, bw, bh),
             )
         )
 
-    # 4. 级联进位校正（从最低位 ×0.0001 往最高位 ×0.1 逐级推算）
-    # 数学原理：若低位整体进度为 f_low ∈ [0, 1)，则当前高位指针的理论指向应为 digit + f_low，
-    # 因此反向减去 f_low 再四舍五入取模 10，即可在 ±0.5 格（±18°）误差内稳定得到准确数字！
+    # 4. 级联进位校正（从最低位 ×0.0001 向最高位 ×0.1 逐级校正）
     f_low = 0.0
     for idx in range(len(raw_pointers) - 1, -1, -1):
         p = raw_pointers[idx]
@@ -490,51 +652,52 @@ def _build_digit_templates(
 
 
 def recognize_roller_digits(
-    deskewed_bgr: np.ndarray,
+    deskewed_enh: np.ndarray,
     roller_bbox: Tuple[int, int, int, int],
     num_digits: int = 5,
 ) -> Tuple[List[DigitResult], np.ndarray, np.ndarray]:
     """
     识别字轮窗口中的 5 位整数数字。
-    原理（通俗版）：
-        1. 裁出字轮窗口，按比例去掉外围厚重的深灰色边框，只留内部 5 个滚轮。
-        2. 使用“黑帽运算（Black-Hat = 闭运算 - 原图）”把较暗的细笔画提取成明亮的白色，
-           同时自动消除光照不均和背景灰底。
-        3. 把区域均匀切成 5 个字槽，用 0~9 多字体模板做归一化互相关（TM_CCOEFF_NORMED）匹配，
-           得分最高者即为识别数字。
-    返回：
-        digit_results : 5 位数字识别结果列表
-        roller_crop   : 字轮原图裁剪（用于可视化）
-        blackhat_img  : 黑帽增强后的字轮图（用于可视化）
+    v2 改进：
+        1. 对字轮局部做小网格 CLAHE + 反锐化掩膜（Unsharp Mask），恢复起雾和强反光下的笔画对比度。
+        2. 黑帽运算后按 99.5% 分位数做鲁棒动态拉伸，避免个别污点压低整体亮度。
+        3. 5 槽切分（左右各留 2 px 容差）+ 固定画布多字体模板匹配。
     """
     rx, ry, rw, rh = roller_bbox
-    roller_crop = deskewed_bgr[ry:ry + rh, rx:rx + rw].copy()
+    roller_crop = deskewed_enh[ry:ry + rh, rx:rx + rw].copy()
     gray = cv2.cvtColor(roller_crop, cv2.COLOR_BGR2GRAY)
 
-    # 1. 裁掉外围凹槽暗边框（顶部阴影较厚约 24%，底部约 8%，左右各约 6%）
-    y0, y1 = int(rh * 0.24), int(rh * 0.92)
-    x0, x1 = int(rw * 0.06), int(rw * 0.94)
-    inner = gray[y0:y1, x0:x1]
+    # 1. 局部 CLAHE + 轻度反锐化，让起雾/反光中的暗色数字边缘更清晰
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 2))
+    g_eq = clahe.apply(gray)
+    g_blur = cv2.GaussianBlur(g_eq, (0, 0), 1.2)
+    g_sharp = cv2.addWeighted(g_eq, 1.5, g_blur, -0.5, 0)
+
+    # 2. 裁掉外围凹槽暗边框
+    y0, y1 = int(round(rh * 0.16)), int(round(rh * 0.92))
+    x0, x1 = int(round(rw * 0.05)), int(round(rw * 0.95))
+    inner = g_sharp[y0:y1, x0:x1]
     ih, iw = inner.shape
 
-    # 2. 黑帽运算：专门用来在灰亮底色上提取黑色文字笔画
-    ksize = max(7, int(round(ih * 0.28)) | 1)  # 保证为奇数
+    # 3. 黑帽运算 + 分位数动态拉伸
+    ksize = max(7, int(round(ih * 0.30)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
     blackhat = cv2.morphologyEx(inner, cv2.MORPH_BLACKHAT, kernel)
-    bh_float = blackhat.astype(np.float32)
+    p99 = float(np.percentile(blackhat, 99.5))
+    bh_float = np.clip(blackhat.astype(np.float32) * (255.0 / max(p99, 20.0)), 0, 255)
 
-    # 3. 按当前字轮尺寸动态生成 0~9 模板
+    # 4. 按当前字轮尺寸动态生成 0~9 模板
     slot_w = iw / float(num_digits)
     canvas_w = max(12, int(round(slot_w * 0.78)))
-    canvas_h = max(16, int(round(ih * 0.78)))
-    target_heights = [max(10, int(round(ih * r))) for r in (0.50, 0.58, 0.66)]
+    canvas_h = max(16, int(round(ih * 0.76)))
+    target_heights = [max(10, int(round(ih * r))) for r in (0.48, 0.56, 0.64)]
     templates = _build_digit_templates(canvas_w, canvas_h, target_heights)
 
-    # 4. 逐个字槽进行滑动窗口模板匹配
+    # 5. 逐个字槽进行滑动窗口模板匹配
     digit_results: List[DigitResult] = []
     for i in range(num_digits):
-        sx0 = max(0, int(round(i * slot_w)) - 1)
-        sx1 = min(iw, int(round((i + 1) * slot_w)) + 1)
+        sx0 = max(0, int(round(i * slot_w)) - 2)
+        sx1 = min(iw, int(round((i + 1) * slot_w)) + 2)
         slot = bh_float[:, sx0:sx1]
 
         scores: Dict[int, float] = {}
@@ -560,7 +723,7 @@ def recognize_roller_digits(
             )
         )
 
-    return digit_results, roller_crop, blackhat
+    return digit_results, roller_crop, bh_float.astype(np.uint8)
 
 
 # ==============================================================================
@@ -572,6 +735,7 @@ def render_visualizations(
     blue_mask: np.ndarray,
     dial_cnt: np.ndarray,
     deskewed_bgr: np.ndarray,
+    deskewed_enh: np.ndarray,
     red_mask: np.ndarray,
     roller_bbox: Tuple[int, int, int, int],
     roller_crop: np.ndarray,
@@ -673,10 +837,10 @@ def render_visualizations(
     cv2.drawContours(p1, [dial_cnt], -1, (0, 255, 0), 3)
     t1 = fit_tile(p1, "1. 蓝色外壳凸包定位表盘")
 
-    # 面板 2：旋转摆正后的表盘
-    p2 = deskewed_bgr.copy()
+    # 面板 2：光照均衡 + 旋转摆正后的表盘
+    p2 = deskewed_enh.copy()
     cv2.rectangle(p2, (rx, ry), (rx + rw, ry + rh), (0, 255, 255), 2)
-    t2 = fit_tile(p2, f"2. 旋转矫正（倾角 {result.tilt_angle_deg:+.2f}°）")
+    t2 = fit_tile(p2, f"2. 光照均衡与旋转矫正（{result.tilt_angle_deg:+.2f}°）")
 
     # 面板 3：红色指针分割掩膜
     p3 = cv2.cvtColor(red_mask, cv2.COLOR_GRAY2BGR)
@@ -750,21 +914,25 @@ def render_visualizations(
 
 def recognize_water_meter(image_path: str | Path, output_dir: str | Path = "output") -> MeterReadingResult:
     """串联全部步骤，完成单张水表图片识别并输出可视化图与 JSON 结果"""
-    orig_bgr = load_image(image_path)
+    raw_bgr = load_image(image_path)
 
-    # 第 1 步：表盘定位
-    dial_cnt, dial_center, dial_radius, blue_mask = detect_dial_region(orig_bgr)
+    # 第 0 步：分辨率归一化 + 自适应光照均衡（CLAHE + Gamma）
+    orig_bgr = resize_to_working_scale(raw_bgr, target_short=480)
+    enh_bgr = normalize_illumination(orig_bgr)
 
-    # 第 2 步：字轮框定位 & 倾斜矫正
-    deskewed_bgr, dial_mask, roller_bbox, tilt_angle = detect_roller_box_and_deskew(
-        orig_bgr, dial_cnt, dial_center, dial_radius
+    # 第 1 步：表盘定位（基于光照均衡图 + 最大内切圆）
+    dial_cnt, dial_center, dial_radius, blue_mask = detect_dial_region(enh_bgr)
+
+    # 第 2 步：字轮框多方案定位、边界精裁 & 倾斜矫正
+    deskewed_orig, deskewed_enh, dial_mask, roller_bbox, tilt_angle = detect_roller_box_and_deskew(
+        orig_bgr, enh_bgr, dial_cnt, dial_center, dial_radius
     )
 
-    # 第 3~5 步：识别 4 个红色指针（先识别各指针所指数字）
-    pointers, red_mask = detect_and_read_pointers(deskewed_bgr, dial_mask, roller_bbox)
+    # 第 3~5 步：识别 4 个红色指针（HSV+Lab + 几何滤波 + 距离变换 + 级联校正）
+    pointers, red_mask = detect_and_read_pointers(deskewed_enh, dial_mask, roller_bbox, dial_radius)
 
-    # 第 6 步：识别上方 5 位字轮整数
-    roller_digits, roller_crop, blackhat_img = recognize_roller_digits(deskewed_bgr, roller_bbox)
+    # 第 6 步：识别上方 5 位字轮整数（局部 CLAHE + 锐化 + 黑帽 + 模板匹配）
+    roller_digits, roller_crop, blackhat_img = recognize_roller_digits(deskewed_enh, roller_bbox)
 
     # 第 7 步：合成总吨数（整数 + 小数）
     integer_str = "".join(str(d.digit) for d in roller_digits)
@@ -788,7 +956,8 @@ def recognize_water_meter(image_path: str | Path, output_dir: str | Path = "outp
         orig_bgr=orig_bgr,
         blue_mask=blue_mask,
         dial_cnt=dial_cnt,
-        deskewed_bgr=deskewed_bgr,
+        deskewed_bgr=deskewed_orig,
+        deskewed_enh=deskewed_enh,
         red_mask=red_mask,
         roller_bbox=roller_bbox,
         roller_crop=roller_crop,
