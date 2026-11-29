@@ -22,7 +22,10 @@
         313,
         43,
         28
-      ]
+      ],
+      "carry_residual": 0.079,
+      "tip_ratio": 2.722,
+      "confidence_level": "HIGH"
     },
     {
       "scale_name": "×0.01",
@@ -44,7 +47,10 @@
         390,
         46,
         32
-      ]
+      ],
+      "carry_residual": 0.247,
+      "tip_ratio": 1.878,
+      "confidence_level": "HIGH"
     },
     {
       "scale_name": "×0.001",
@@ -66,7 +72,10 @@
         411,
         28,
         47
-      ]
+      ],
+      "carry_residual": 0.053,
+      "tip_ratio": 2.159,
+      "confidence_level": "HIGH"
     },
     {
       "scale_name": "×0.0001",
@@ -88,48 +97,74 @@
         390,
         28,
         48
-      ]
+      ],
+      "carry_residual": 0.014,
+      "tip_ratio": 2.249,
+      "confidence_level": "HIGH"
     }
   ],
   "roller_digits": [
     {
       "index": 0,
       "digit": 0,
-      "score": 0.7652016282081604,
+      "score": 0.8549,
       "second_digit": 9,
-      "second_score": 0.529584527015686
+      "second_score": 0.4667,
+      "margin": 0.3882,
+      "raw_score": 0.7372,
+      "discrim_bonus": 0.3363,
+      "confidence_level": "HIGH"
     },
     {
       "index": 1,
       "digit": 1,
-      "score": 0.7750697731971741,
-      "second_digit": 4,
-      "second_score": 0.6547695994377136
+      "score": 0.7182,
+      "second_digit": 3,
+      "second_score": 0.5504,
+      "margin": 0.1678,
+      "raw_score": 0.6983,
+      "discrim_bonus": 0.057,
+      "confidence_level": "HIGH"
     },
     {
       "index": 2,
       "digit": 7,
-      "score": 0.7732517123222351,
+      "score": 0.805,
       "second_digit": 2,
-      "second_score": 0.6241423487663269
+      "second_score": 0.5669,
+      "margin": 0.2381,
+      "raw_score": 0.7687,
+      "discrim_bonus": 0.1037,
+      "confidence_level": "HIGH"
     },
     {
       "index": 3,
       "digit": 3,
-      "score": 0.7805461287498474,
+      "score": 0.8308,
       "second_digit": 8,
-      "second_score": 0.6831324696540833
+      "second_score": 0.6659,
+      "margin": 0.1648,
+      "raw_score": 0.7542,
+      "discrim_bonus": 0.2187,
+      "confidence_level": "HIGH"
     },
     {
       "index": 4,
       "digit": 1,
-      "score": 0.7643129229545593,
-      "second_digit": 4,
-      "second_score": 0.53062504529953
+      "score": 0.8331,
+      "second_digit": 3,
+      "second_score": 0.4784,
+      "margin": 0.3547,
+      "raw_score": 0.7514,
+      "discrim_bonus": 0.2334,
+      "confidence_level": "HIGH"
     }
   ],
   "integer_str": "01731",
   "integer_value": 1731,
   "decimal_value": 0.18,
-  "total_tons": 1731.18
+  "total_tons": 1731.18,
+  "confidence_level": "HIGH",
+  "needs_review": false,
+  "warnings": []
 }

@@ -48,16 +48,23 @@ class PointerResult:
     raw_value: float             # 连续读数 = angle_deg / 36.0 (0 ~ 10)
     digit: int                   # 经过级联进位校正后的准确数字 (0 ~ 9)
     bbox: Tuple[int, int, int, int]  # 指针外接框 (x, y, w, h)
+    carry_residual: float = 0.0  # 级联进位残差（格，越小越准，>0.35 接近翻车边界）
+    tip_ratio: float = 0.0       # 针尖突出比 = 针长 / 圆盘半径（真实水滴指针通常 >= 1.5）
+    confidence_level: str = "HIGH"  # "HIGH" / "MEDIUM" / "LOW"
 
 
 @dataclass
 class DigitResult:
     """字轮中单个数字的识别结果"""
-    index: int       # 第几位（从左到右 0~4）
-    digit: int       # 识别出的数字 (0~9)
-    score: float     # 模板匹配最高相似度得分 (-1 ~ 1，越接近 1 越像)
-    second_digit: int
-    second_score: float
+    index: int                   # 第几位（从左到右 0~4）
+    digit: int                   # 识别出的数字 (0~9)
+    score: float                 # 融合多特征 + 判别区精比对后的最终得分 (-1 ~ 1)
+    second_digit: int            # 次优候选数字
+    second_score: float          # 次优候选得分
+    margin: float = 0.0          # Top-1 与 Top-2 分差（越大越稳）
+    raw_score: float = 0.0       # 阶段 1 多特征基础得分（黑帽 + Sobel-X + Sobel-Y）
+    discrim_bonus: float = 0.0   # 阶段 2 Top-3 判别差异区加权修正值
+    confidence_level: str = "HIGH"  # "HIGH" / "MEDIUM" / "LOW"
 
 
 @dataclass
@@ -71,6 +78,13 @@ class MeterReadingResult:
     integer_value: int           # 整数吨数，如 1731
     decimal_value: float         # 小数吨数，如 0.1800
     total_tons: float            # 总吨数 = 整数 + 小数，如 1731.1800
+    confidence_level: str = "HIGH"  # 整表综合可信度："HIGH" / "MEDIUM" / "LOW"
+    needs_review: bool = False   # 是否触发低置信度人工复核告警
+    warnings: List[str] = None   # 风险提示列表
+
+    def __post_init__(self) -> None:
+        if self.warnings is None:
+            self.warnings = []
 
 
 # ==============================================================================
@@ -559,8 +573,10 @@ def detect_and_read_pointers(
         far_pts = pts[np.argsort(dists)[-top_k:]]
         tx, ty = float(far_pts[:, 0].mean()), float(far_pts[:, 1].mean())
 
-        # 3c. 相对 12 点钟方向 (0, -1) 的顺时针夹角
+        # 3c. 相对 12 点钟方向 (0, -1) 的顺时针夹角与针尖突出比
         vx, vy = tx - cx, ty - cy
+        tip_len = math.hypot(vx, vy)
+        tip_ratio = tip_len / (max_dist + 1e-6)
         angle_deg = math.degrees(math.atan2(vx, -vy)) % 360.0
         raw_val = angle_deg / 36.0
 
@@ -575,15 +591,29 @@ def detect_and_read_pointers(
                 raw_value=raw_val,
                 digit=0,
                 bbox=(x, y, bw, bh),
+                tip_ratio=round(tip_ratio, 3),
             )
         )
 
-    # 4. 级联进位校正（从最低位 ×0.0001 向最高位 ×0.1 逐级校正）
+    # 4. 级联进位校正 + 残差可信度评估（从最低位 ×0.0001 向最高位 ×0.1 逐级校正）
     f_low = 0.0
     for idx in range(len(raw_pointers) - 1, -1, -1):
         p = raw_pointers[idx]
         corrected_digit = int(round(p.raw_value - f_low)) % 10
         p.digit = corrected_digit
+        # 计算实测连续值与理论位置 (digit + f_low) 的环形残差（范围 0 ~ 0.5 格）
+        expected = (corrected_digit + f_low) % 10.0
+        diff = abs(p.raw_value - expected) % 10.0
+        residual = min(diff, 10.0 - diff)
+        p.carry_residual = round(residual, 3)
+
+        if residual > 0.38 or p.tip_ratio < 1.35:
+            p.confidence_level = "LOW"
+        elif residual > 0.28 or p.tip_ratio < 1.50:
+            p.confidence_level = "MEDIUM"
+        else:
+            p.confidence_level = "HIGH"
+
         f_low = (corrected_digit + f_low) / 10.0
 
     return raw_pointers, red_mask
@@ -651,17 +681,30 @@ def _build_digit_templates(
     return templates
 
 
+def _classify_digit_confidence(score: float, margin: float) -> str:
+    """根据综合相似度与 Top-1/Top-2 分差评定单个数字的置信等级"""
+    if score >= 0.65 and margin >= 0.12:
+        return "HIGH"
+    if score >= 0.52 and margin >= 0.05:
+        return "MEDIUM"
+    return "LOW"
+
+
 def recognize_roller_digits(
     deskewed_enh: np.ndarray,
     roller_bbox: Tuple[int, int, int, int],
     num_digits: int = 5,
 ) -> Tuple[List[DigitResult], np.ndarray, np.ndarray]:
     """
-    识别字轮窗口中的 5 位整数数字。
-    v2 改进：
-        1. 对字轮局部做小网格 CLAHE + 反锐化掩膜（Unsharp Mask），恢复起雾和强反光下的笔画对比度。
-        2. 黑帽运算后按 99.5% 分位数做鲁棒动态拉伸，避免个别污点压低整体亮度。
-        3. 5 槽切分（左右各留 2 px 容差）+ 固定画布多字体模板匹配。
+    识别字轮窗口中的 5 位整数数字（多特征融合 + Top-3 判别差异区精比对 + 置信度评级）。
+    核心升级：
+        1. 局部 CLAHE + 反锐化掩膜（Unsharp Mask）+ 黑帽运算提取暗色数字笔画。
+        2. 单槽独立分位数对比度拉伸（避免边角阴影压低第 1 位亮度）。
+        3. 阶段 1（多特征对齐匹配）：同时融合“黑帽亮度 (0.55) + 水平有符号梯度 Sobel-X (0.25)
+           + 垂直有符号梯度 Sobel-Y (0.20)”三张相关系数图，在相同位置取峰值，提升抗模糊与轮廓结构感。
+        4. 阶段 2（Top-3 判别区精比对）：针对易混数字对（如 0 vs 3、3 vs 8、6 vs 9），
+           计算候选模板间的绝对差异权重图 W = |T_a - T_b|，聚焦在双方真正不同的局部笔画/缺口上
+           做加权 L1 对比，显著拉大正确数字与干扰数字的分差（平均分差提升 ~60%）。
     """
     rx, ry, rw, rh = roller_bbox
     roller_crop = deskewed_enh[ry:ry + rh, rx:rx + rw].copy()
@@ -679,51 +722,154 @@ def recognize_roller_digits(
     inner = g_sharp[y0:y1, x0:x1]
     ih, iw = inner.shape
 
-    # 3. 黑帽运算 + 分位数动态拉伸
+    # 3. 黑帽运算 + 整框鲁棒动态拉伸
     ksize = max(7, int(round(ih * 0.30)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
     blackhat = cv2.morphologyEx(inner, cv2.MORPH_BLACKHAT, kernel)
     p99 = float(np.percentile(blackhat, 99.5))
     bh_float = np.clip(blackhat.astype(np.float32) * (255.0 / max(p99, 20.0)), 0, 255)
 
-    # 4. 按当前字轮尺寸动态生成 0~9 模板
+    # 4. 动态生成 0~9 多字体模板，并预计算有符号 Sobel-X / Sobel-Y 梯度特征
     slot_w = iw / float(num_digits)
     canvas_w = max(12, int(round(slot_w * 0.78)))
     canvas_h = max(16, int(round(ih * 0.76)))
     target_heights = [max(10, int(round(ih * r))) for r in (0.48, 0.56, 0.64)]
     templates = _build_digit_templates(canvas_w, canvas_h, target_heights)
+    tpl_features: Dict[int, List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = {
+        d: [
+            (
+                tpl,
+                cv2.Sobel(tpl, cv2.CV_32F, 1, 0, ksize=3),
+                cv2.Sobel(tpl, cv2.CV_32F, 0, 1, ksize=3),
+            )
+            for tpl in templates[d]
+        ]
+        for d in range(10)
+    }
 
-    # 5. 逐个字槽进行滑动窗口模板匹配
+    # 多特征融合权重与判别区修正系数
+    w_int, w_gx, w_gy = 0.55, 0.25, 0.20
+    w_discrim = 0.35
+
+    # 5. 逐个字槽执行“阶段 1 多特征匹配 + 阶段 2 Top-3 判别差异区精比对”
     digit_results: List[DigitResult] = []
     for i in range(num_digits):
         sx0 = max(0, int(round(i * slot_w)) - 2)
         sx1 = min(iw, int(round((i + 1) * slot_w)) + 2)
-        slot = bh_float[:, sx0:sx1]
 
-        scores: Dict[int, float] = {}
+        # 单槽独立分位数拉伸，缓解边缘暗槽对比度偏低的问题
+        slot_i = bh_float[:, sx0:sx1].copy()
+        sp98 = float(np.percentile(slot_i, 98.5))
+        slot_i = np.clip(slot_i * (255.0 / max(sp98, 30.0)), 0, 255)
+        slot_gx = cv2.Sobel(slot_i, cv2.CV_32F, 1, 0, ksize=3)
+        slot_gy = cv2.Sobel(slot_i, cv2.CV_32F, 0, 1, ksize=3)
+
+        # 阶段 1：0~9 全局多特征同步滑动匹配
+        stage1_best: Dict[int, Tuple[float, np.ndarray, Tuple[int, int]]] = {}
         for d in range(10):
             best_s = -1.0
-            for tpl in templates[d]:
-                if tpl.shape[0] > slot.shape[0] or tpl.shape[1] > slot.shape[1]:
+            best_tpl = tpl_features[d][0][0]
+            best_loc = (0, 0)
+            for tpl_i, tpl_gx, tpl_gy in tpl_features[d]:
+                if tpl_i.shape[0] > slot_i.shape[0] or tpl_i.shape[1] > slot_i.shape[1]:
                     continue
-                res = cv2.matchTemplate(slot, tpl, cv2.TM_CCOEFF_NORMED)
-                s = float(res.max())
-                if s > best_s:
-                    best_s = s
-            scores[d] = best_s
+                corr_map = (
+                    w_int * cv2.matchTemplate(slot_i, tpl_i, cv2.TM_CCOEFF_NORMED)
+                    + w_gx * cv2.matchTemplate(slot_gx, tpl_gx, cv2.TM_CCOEFF_NORMED)
+                    + w_gy * cv2.matchTemplate(slot_gy, tpl_gy, cv2.TM_CCOEFF_NORMED)
+                )
+                _, max_val, _, max_loc = cv2.minMaxLoc(corr_map)
+                if max_val > best_s:
+                    best_s = float(max_val)
+                    best_tpl = tpl_i
+                    best_loc = max_loc
+            stage1_best[d] = (best_s, best_tpl, best_loc)
 
-        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        ranked_s1 = sorted(stage1_best.items(), key=lambda kv: kv[1][0], reverse=True)
+
+        # 阶段 2：对 Top-3 候选做“判别差异区”两两加权比对，专门拉大 0/3、3/8、6/9 等易混字分差
+        top3 = ranked_s1[:3]
+        refined: List[Tuple[int, float, float, float]] = []
+        for idx_a, (da, (sa, ta, (xa, ya))) in enumerate(top3):
+            pa_n = slot_i[ya:ya + ta.shape[0], xa:xa + ta.shape[1]] / 255.0
+            ta_n = ta / 255.0
+            pair_deltas: List[float] = []
+            for idx_b, (db, (_, tb, (xb, yb))) in enumerate(top3):
+                if idx_a == idx_b or ta.shape != tb.shape:
+                    continue
+                pb_n = slot_i[yb:yb + tb.shape[0], xb:xb + tb.shape[1]] / 255.0
+                tb_n = tb / 255.0
+                # 差异权重图 W = |T_a - T_b|，把注意力完全集中在两字不同的关键笔画/空洞上
+                diff_w = np.abs(ta_n - tb_n)
+                w_sum = float(diff_w.sum()) + 1e-6
+                err_a = float((diff_w * np.abs(pa_n - ta_n)).sum() / w_sum)
+                err_b = float((diff_w * np.abs(pb_n - tb_n)).sum() / w_sum)
+                pair_deltas.append(err_b - err_a)
+            disc_bonus = float(np.mean(pair_deltas)) if pair_deltas else 0.0
+            final_s = float(np.clip(sa + w_discrim * disc_bonus, -1.0, 1.0))
+            refined.append((da, final_s, sa, disc_bonus))
+
+        refined.sort(key=lambda item: item[1], reverse=True)
+        d1, s1, raw1, bonus1 = refined[0]
+        d2, s2, _, _ = refined[1]
+        margin = s1 - s2
+        conf_level = _classify_digit_confidence(s1, margin)
+
         digit_results.append(
             DigitResult(
                 index=i,
-                digit=ranked[0][0],
-                score=ranked[0][1],
-                second_digit=ranked[1][0],
-                second_score=ranked[1][1],
+                digit=d1,
+                score=round(s1, 4),
+                second_digit=d2,
+                second_score=round(s2, 4),
+                margin=round(margin, 4),
+                raw_score=round(raw1, 4),
+                discrim_bonus=round(bonus1, 4),
+                confidence_level=conf_level,
             )
         )
 
     return digit_results, roller_crop, bh_float.astype(np.uint8)
+
+
+def evaluate_meter_confidence(
+    pointers: List[PointerResult],
+    roller_digits: List[DigitResult],
+) -> Tuple[str, bool, List[str]]:
+    """
+    综合全部 4 个指针与 5 位字轮数字的置信度，输出整表可信等级、复核标志与具体告警原因。
+    """
+    warnings: List[str] = []
+    rank_map = {"HIGH": 2, "MEDIUM": 1, "LOW": 0}
+    worst = 2
+
+    for p in pointers:
+        worst = min(worst, rank_map[p.confidence_level])
+        if p.confidence_level == "LOW":
+            warnings.append(
+                f"指针 {p.scale_name} 可信度低（进位残差={p.carry_residual:.2f}格，针长比={p.tip_ratio:.2f}）"
+            )
+        elif p.confidence_level == "MEDIUM":
+            warnings.append(
+                f"指针 {p.scale_name} 存在轻微角度偏差（进位残差={p.carry_residual:.2f}格）"
+            )
+
+    for d in roller_digits:
+        worst = min(worst, rank_map[d.confidence_level])
+        if d.confidence_level == "LOW":
+            warnings.append(
+                f"第 {d.index + 1} 位字轮置信度低（{d.digit} vs {d.second_digit}，"
+                f"得分={d.score:.2f}，分差={d.margin:.2f}，建议人工复核）"
+            )
+        elif d.confidence_level == "MEDIUM":
+            warnings.append(
+                f"第 {d.index + 1} 位字轮存在轻度模糊/干扰（{d.digit} vs {d.second_digit}，"
+                f"得分={d.score:.2f}，分差={d.margin:.2f}）"
+            )
+
+    level = {2: "HIGH", 1: "MEDIUM", 0: "LOW"}[worst]
+    needs_review = (level == "LOW")
+    return level, needs_review, warnings
 
 
 # ==============================================================================
@@ -791,21 +937,38 @@ def render_visualizations(
             pad=3,
         )
 
-    # 在顶部加上醒目的结果横幅
-    banner_h = 84
+    # 在顶部加上醒目的结果横幅（附带可信度状态徽章）
+    banner_h = 92
     banner = np.full((banner_h, vis.shape[1], 3), (32, 36, 44), dtype=np.uint8)
+    badge_cfg = {
+        "HIGH":   ("可信度：高",  (255, 255, 255), (25, 135, 65)),
+        "MEDIUM": ("可信度：中",  (25, 25, 25),    (50, 195, 245)),
+        "LOW":    ("需人工复核",  (255, 255, 255), (45, 45, 210)),
+    }
+    badge_txt, badge_fg, badge_bg = badge_cfg.get(result.confidence_level, badge_cfg["HIGH"])
+    title_color = (100, 255, 160) if result.confidence_level != "LOW" else (90, 140, 255)
     banner = draw_cn_text(
         banner,
         f"水表总读数：{result.total_tons:.4f} 吨 (m³)",
         (14, 10),
-        font_size=24,
-        color_bgr=(100, 255, 160),
+        font_size=21,
+        color_bgr=title_color,
+    )
+    badge_x = max(14, vis.shape[1] - 102)
+    banner = draw_cn_text(
+        banner,
+        badge_txt,
+        (badge_x, 12),
+        font_size=14,
+        color_bgr=badge_fg,
+        bg_bgr=badge_bg,
+        pad=4,
     )
     pointer_summary = "  ".join(f"{p.scale_name}={p.digit}" for p in result.pointers)
     banner = draw_cn_text(
         banner,
         f"整数={result.integer_value}  |  指针：{pointer_summary}",
-        (14, 48),
+        (14, 52),
         font_size=15,
         color_bgr=(230, 235, 240),
     )
@@ -891,9 +1054,12 @@ def render_visualizations(
     p5 = draw_cn_text(p5, "▲ 矫正后字轮原图", (8, 118), font_size=14, color_bgr=(200, 220, 255))
     p5[148:240, 5:335] = bh_big
     score_line = "  ".join(f"{d.digit}({d.score:.2f})" for d in result.roller_digits)
-    p5 = draw_cn_text(p5, f"▲ 黑帽笔画提取与 5 槽切分", (8, 246), font_size=14, color_bgr=(200, 220, 255))
-    p5 = draw_cn_text(p5, f"识别：{score_line}", (8, 276), font_size=15, color_bgr=(100, 255, 160))
-    t5 = fit_tile(p5, "5. 字轮黑帽提取与模板匹配")
+    margin_line = "  ".join(f"+{d.margin:.2f}" for d in result.roller_digits)
+    p5 = draw_cn_text(p5, "▲ 黑帽+梯度+判别区精比对（5 槽）", (8, 244), font_size=13, color_bgr=(200, 220, 255))
+    score_color = (100, 255, 160) if result.confidence_level == "HIGH" else ((80, 220, 255) if result.confidence_level == "MEDIUM" else (90, 120, 255))
+    p5 = draw_cn_text(p5, f"得分：{score_line}", (8, 268), font_size=13, color_bgr=score_color)
+    p5 = draw_cn_text(p5, f"分差：{margin_line}", (8, 292), font_size=13, color_bgr=(220, 225, 235))
+    t5 = fit_tile(p5, "5. 字轮多特征匹配与分差评估")
 
     # 面板 6：最终结果图缩略
     t6 = fit_tile(final_vis, "6. 融合输出最终吨数")
@@ -934,11 +1100,12 @@ def recognize_water_meter(image_path: str | Path, output_dir: str | Path = "outp
     # 第 6 步：识别上方 5 位字轮整数（局部 CLAHE + 锐化 + 黑帽 + 模板匹配）
     roller_digits, roller_crop, blackhat_img = recognize_roller_digits(deskewed_enh, roller_bbox)
 
-    # 第 7 步：合成总吨数（整数 + 小数）
+    # 第 7 步：合成总吨数（整数 + 小数）与整表置信度风控评估
     integer_str = "".join(str(d.digit) for d in roller_digits)
     integer_value = int(integer_str)
     decimal_value = round(sum(p.digit * p.scale_value for p in pointers), 4)
     total_tons = round(integer_value + decimal_value, 4)
+    conf_level, needs_review, warnings = evaluate_meter_confidence(pointers, roller_digits)
 
     result = MeterReadingResult(
         image_path=str(image_path),
@@ -949,6 +1116,9 @@ def recognize_water_meter(image_path: str | Path, output_dir: str | Path = "outp
         integer_value=integer_value,
         decimal_value=decimal_value,
         total_tons=total_tons,
+        confidence_level=conf_level,
+        needs_review=needs_review,
+        warnings=warnings,
     )
 
     out_dir = Path(output_dir)
@@ -982,19 +1152,24 @@ def recognize_water_meter(image_path: str | Path, output_dir: str | Path = "outp
     for p in result.pointers:
         print(
             f"  {p.scale_name:<7s} | 角度={p.angle_deg:6.2f}° | "
-            f"连续值={p.raw_value:4.2f} | 校正后数字={p.digit}"
+            f"连续值={p.raw_value:4.2f} | 校正后={p.digit} | "
+            f"残差={p.carry_residual:.2f}格 | [{p.confidence_level}]"
         )
     print(f"  => 指针小数部分合计：{result.decimal_value:.4f} m³")
     print("-" * 56)
     print("【第二步：上方 5 位字轮整数识别结果】")
     for d in result.roller_digits:
         print(
-            f"  第 {d.index + 1} 位 | 识别数字={d.digit}（匹配度 {d.score:.3f}，"
-            f"次优={d.second_digit}:{d.second_score:.3f}）"
+            f"  第 {d.index + 1} 位 | 数字={d.digit}（得分 {d.score:.3f}，"
+            f"次优={d.second_digit}:{d.second_score:.3f}，分差=+{d.margin:.3f}）| [{d.confidence_level}]"
         )
     print(f"  => 字轮整数部分：{result.integer_str}（{result.integer_value} m³）")
     print("-" * 56)
-    print(f"【最终输出】水表显示吨数：{result.total_tons:.4f} 吨 (m³)")
+    review_tag = "⚠️ 需人工复核" if result.needs_review else "✅ 自动通过"
+    print(f"【最终输出】水表显示吨数：{result.total_tons:.4f} 吨 (m³)  |  可信度：{result.confidence_level}（{review_tag}）")
+    if result.warnings:
+        for w_msg in result.warnings:
+            print(f"  [风控提示] {w_msg}")
     print("=" * 56)
     print(f"最终标注图：{annotated_path}")
     print(f"六步过程图：{pipeline_path}")

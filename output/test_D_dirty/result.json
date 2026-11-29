@@ -22,7 +22,10 @@
         292,
         40,
         26
-      ]
+      ],
+      "carry_residual": 0.112,
+      "tip_ratio": 2.426,
+      "confidence_level": "HIGH"
     },
     {
       "scale_name": "×0.01",
@@ -44,7 +47,10 @@
         371,
         40,
         27
-      ]
+      ],
+      "carry_residual": 0.11,
+      "tip_ratio": 2.108,
+      "confidence_level": "HIGH"
     },
     {
       "scale_name": "×0.001",
@@ -66,7 +72,10 @@
         396,
         26,
         42
-      ]
+      ],
+      "carry_residual": 0.098,
+      "tip_ratio": 2.185,
+      "confidence_level": "HIGH"
     },
     {
       "scale_name": "×0.0001",
@@ -88,48 +97,76 @@
         374,
         25,
         42
-      ]
+      ],
+      "carry_residual": 0.004,
+      "tip_ratio": 2.25,
+      "confidence_level": "HIGH"
     }
   ],
   "roller_digits": [
     {
       "index": 0,
       "digit": 0,
-      "score": 0.5581918358802795,
+      "score": 0.5674,
       "second_digit": 3,
-      "second_score": 0.5136004686355591
+      "second_score": 0.5067,
+      "margin": 0.0607,
+      "raw_score": 0.5458,
+      "discrim_bonus": 0.0617,
+      "confidence_level": "MEDIUM"
     },
     {
       "index": 1,
       "digit": 1,
-      "score": 0.7196841835975647,
-      "second_digit": 7,
-      "second_score": 0.5272858738899231
+      "score": 0.7275,
+      "second_digit": 3,
+      "second_score": 0.4758,
+      "margin": 0.2517,
+      "raw_score": 0.6856,
+      "discrim_bonus": 0.1198,
+      "confidence_level": "HIGH"
     },
     {
       "index": 2,
       "digit": 7,
-      "score": 0.7096612453460693,
+      "score": 0.7218,
       "second_digit": 2,
-      "second_score": 0.5833409428596497
+      "second_score": 0.4988,
+      "margin": 0.223,
+      "raw_score": 0.6865,
+      "discrim_bonus": 0.101,
+      "confidence_level": "HIGH"
     },
     {
       "index": 3,
       "digit": 3,
-      "score": 0.7876634001731873,
+      "score": 0.8433,
       "second_digit": 8,
-      "second_score": 0.688356339931488
+      "second_score": 0.6531,
+      "margin": 0.1902,
+      "raw_score": 0.7509,
+      "discrim_bonus": 0.2639,
+      "confidence_level": "HIGH"
     },
     {
       "index": 4,
       "digit": 1,
-      "score": 0.6921980381011963,
+      "score": 0.758,
       "second_digit": 4,
-      "second_score": 0.5088412165641785
+      "second_score": 0.4718,
+      "margin": 0.2862,
+      "raw_score": 0.7027,
+      "discrim_bonus": 0.1579,
+      "confidence_level": "HIGH"
     }
   ],
   "integer_str": "01731",
   "integer_value": 1731,
   "decimal_value": 0.18,
-  "total_tons": 1731.18
+  "total_tons": 1731.18,
+  "confidence_level": "MEDIUM",
+  "needs_review": false,
+  "warnings": [
+    "第 1 位字轮存在轻度模糊/干扰（0 vs 3，得分=0.57，分差=0.06）"
+  ]
 }
