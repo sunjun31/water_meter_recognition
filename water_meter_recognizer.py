@@ -33,6 +33,48 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 # ==============================================================================
+# 消融实验开关：默认全部开启 = 完整 v2.1 流水线（正常使用时无需修改）
+# ablation_study.py 会临时关闭其中某些模块以评估各模块的贡献
+# ==============================================================================
+
+ABLATION_DEFAULTS: Dict[str, bool] = {
+    # 第 0 步
+    "resize": True,               # 短边 480 px 分辨率归一化
+    "illum_gamma": True,          # Lab-L 自适应 Gamma
+    "illum_clahe": True,          # Lab-L CLAHE
+    # 第 1 步
+    "dial_dt_incircle": True,     # 距离变换最大内切圆（关闭 → 最小外接圆）
+    # 第 2 步
+    "roller_inner_mask": True,    # 0.84r 内切圆掩膜 + 亮色填充
+    "roller_otsu": True,          # 候选 A：掩膜内 Otsu
+    "roller_adapt": True,         # 候选 B：局部自适应阈值
+    "roller_blackhat": True,      # 候选 C：黑帽 + 水平闭合
+    "roller_texture_score": True, # Sobel-X 纹理打分项
+    "deskew": True,               # 仿射旋转摆正
+    "roller_hcrop": True,         # 列 p20 白间隙水平精裁
+    "roller_vcrop": True,         # 黑帽滑窗垂直精裁
+    # 第 3~5 步
+    "ptr_lab_fusion": True,       # HSV ∩ Lab-a ∪ 强 Lab-a 联合（关闭 → 仅 HSV）
+    "ptr_geom_filter": True,      # 长宽比 / 凸度几何滤波
+    "ptr_dt_center": True,        # 距离变换圆心（关闭 → 轮廓矩质心）
+    "ptr_tip_cluster": True,      # 最远点簇针尖（关闭 → 单个最远点）
+    "ptr_carry": True,            # 级联进位校正（关闭 → floor(raw)）
+    # 第 6 步
+    "digit_local_enhance": True,  # 字轮局部 CLAHE + 反锐化
+    "digit_slot_stretch": True,   # 单槽分位数拉伸
+    "digit_sobel": True,          # Sobel-X/Y 梯度特征融合（关闭 → 仅黑帽亮度）
+    "digit_discrim": True,        # Top-3 判别差异区精比对
+    "digit_multi_font": True,     # 多字体模板（关闭 → 仅 Arial）
+    "digit_fixed_canvas": True,   # 固定宽度画布居中模板（关闭 → 紧贴字形裁剪）
+}
+ABLATION: Dict[str, bool] = dict(ABLATION_DEFAULTS)
+
+
+def _on(key: str) -> bool:
+    return ABLATION.get(key, True)
+
+
+# ==============================================================================
 # 数据结构定义：用来清晰地保存每一步的识别结果
 # ==============================================================================
 
@@ -178,7 +220,7 @@ def resize_to_working_scale(img_bgr: np.ndarray, target_short: int = 480) -> np.
     """
     h, w = img_bgr.shape[:2]
     short = min(h, w)
-    if abs(short - target_short) < 20:
+    if not _on("resize") or abs(short - target_short) < 20:
         return img_bgr.copy()
     scale = target_short / float(short)
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
@@ -197,7 +239,9 @@ def normalize_illumination(img_bgr: np.ndarray) -> np.ndarray:
     l_ch, a_ch, b_ch = cv2.split(lab)
     med = float(np.median(l_ch))
 
-    if med < 105.0:
+    if not _on("illum_gamma"):
+        pass
+    elif med < 105.0:
         gamma = float(np.clip(np.log(135.0 / 255.0) / np.log(max(med, 8.0) / 255.0), 0.35, 1.0))
         lut = np.array([np.clip(((i / 255.0) ** gamma) * 255.0, 0, 255) for i in range(256)], dtype=np.uint8)
         l_ch = cv2.LUT(l_ch, lut)
@@ -206,6 +250,10 @@ def normalize_illumination(img_bgr: np.ndarray) -> np.ndarray:
         lut = np.array([np.clip(((i / 255.0) ** gamma) * 255.0, 0, 255) for i in range(256)], dtype=np.uint8)
         l_ch = cv2.LUT(l_ch, lut)
 
+    if not _on("illum_clahe"):
+        if not _on("illum_gamma"):
+            return img_bgr.copy()
+        return cv2.cvtColor(cv2.merge([l_ch, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
     l_eq = clahe.apply(l_ch)
     return cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
@@ -258,6 +306,9 @@ def detect_dial_region(img_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[float, fl
         if icnts:
             dial_cnt = max(icnts, key=cv2.contourArea)
             if cv2.contourArea(dial_cnt) > 0.10 * h * w:
+                if not _on("dial_dt_incircle"):
+                    (ecx, ecy), er = cv2.minEnclosingCircle(dial_cnt)
+                    return dial_cnt, (float(ecx), float(ecy)), float(er), blue_mask
                 # 3. 距离变换求最大内切圆：对表壳局部反光豁口/耳翼免疫
                 dial_mask = np.zeros((h, w), dtype=np.uint8)
                 cv2.drawContours(dial_mask, [dial_cnt], -1, 255, -1)
@@ -334,6 +385,8 @@ def detect_roller_box_and_deskew(
     y1 = min(h, int(round(dcy - dial_radius * 0.04)))
     roi = gray[y0:y1, x0:x1]
     roi_mask = inner_circle[y0:y1, x0:x1]
+    if not _on("roller_inner_mask"):
+        roi_mask = np.full_like(roi_mask, 255)
     rh_roi, rw_roi = roi.shape
 
     # 用表盘内部偏亮背景色填充掩膜外像素，防止圆边界产生伪暗块
@@ -369,6 +422,12 @@ def detect_roller_box_and_deskew(
     m_bh2 = cv2.morphologyEx(cv2.morphologyEx(m_bh_raw, cv2.MORPH_CLOSE, np.ones((5, kw_bh2), np.uint8)), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
 
     cand_masks = [("otsu", m_otsu), ("adapt", m_adapt), ("bh1", m_bh1), ("bh2", m_bh2)]
+    cand_masks = [
+        (n, m) for n, m in cand_masks
+        if (n == "otsu" and _on("roller_otsu"))
+        or (n == "adapt" and _on("roller_adapt"))
+        or (n.startswith("bh") and _on("roller_blackhat"))
+    ]
 
     # 3. 几何先验 + 内部垂直笔画纹理（Sobel-X）联合打分选出最佳字轮框
     best_rect = None
@@ -421,8 +480,9 @@ def detect_roller_box_and_deskew(
                 continue
             gx = cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3)
             tex = float(np.mean(np.abs(gx)))
+            tex_term = (0.5 + min(tex, 60.0) / 40.0) if _on("roller_texture_score") else 1.0
 
-            score = fill_ratio * aspect_score * center_score * (0.5 + min(tex, 60.0) / 40.0) * math.sqrt(area)
+            score = fill_ratio * aspect_score * center_score * tex_term * math.sqrt(area)
             if score > best_score:
                 best_score = score
                 best_rect = ((cx_global, cy_global), (rw, rh), rangle)
@@ -431,6 +491,8 @@ def detect_roller_box_and_deskew(
         raise RuntimeError("未能在表盘上半区检测到字轮矩形窗口，请检查图片是否清晰或表盘是否完整。")
 
     (rcx, rcy), (rw, rh), tilt_angle = best_rect
+    if not _on("deskew"):
+        tilt_angle = 0.0
 
     # 4. 围绕表盘中心做仿射旋转，把原图、增强图与内圆掩膜同步摆正
     rot_mat = cv2.getRotationMatrix2D((dcx, dcy), tilt_angle, 1.0)
@@ -461,13 +523,13 @@ def detect_roller_box_and_deskew(
         if bright_cols[c_idx]:
             right_cut = c_idx
             break
-    if right_cut - left_cut >= int(bw * 0.65):
+    if _on("roller_hcrop") and right_cut - left_cut >= int(bw * 0.65):
         bx += left_cut
         bw = right_cut - left_cut
 
     # 5b. 垂直精裁：若框高明显偏高（如包含上方 'Qs=4.0m³/h'），滑窗锁定黑帽数字能量最密集的水平带
     expected_h = bw / 3.45
-    if bh > expected_h * 1.25:
+    if _on("roller_vcrop") and bh > expected_h * 1.25:
         crop_g = cv2.cvtColor(deskewed_enh[by:by + bh, bx:bx + bw], cv2.COLOR_BGR2GRAY)
         kb = max(9, int(round(expected_h * 0.35)) | 1)
         cbh = cv2.morphologyEx(crop_g, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kb, kb)))
@@ -509,10 +571,13 @@ def detect_and_read_pointers(
     red_hsv = cv2.bitwise_or(red_low, red_high)
 
     a_channel = lab[:, :, 1]
-    red_combined = cv2.bitwise_or(
-        cv2.bitwise_and(red_hsv, cv2.inRange(a_channel, 136, 255)),
-        cv2.inRange(a_channel, 152, 255),
-    )
+    if _on("ptr_lab_fusion"):
+        red_combined = cv2.bitwise_or(
+            cv2.bitwise_and(red_hsv, cv2.inRange(a_channel, 136, 255)),
+            cv2.inRange(a_channel, 152, 255),
+        )
+    else:
+        red_combined = red_hsv
     red_mask = cv2.bitwise_and(red_combined, dial_mask)
 
     # 排除字轮框及字轮以上区域（4 个红色小数指针均位于字轮下方）
@@ -533,7 +598,7 @@ def detect_and_read_pointers(
         _, _, bw, bh = cv2.boundingRect(c)
         aspect = max(bw, bh) / (min(bw, bh) + 1e-6)
         solidity = area / (cv2.contourArea(cv2.convexHull(c)) + 1e-6)
-        if aspect > 2.6 or solidity < 0.50:
+        if _on("ptr_geom_filter") and (aspect > 2.6 or solidity < 0.50):
             continue
         valid_cnts.append(c)
 
@@ -565,11 +630,15 @@ def detect_and_read_pointers(
         weights = dt[peak_y, peak_x]
         cx = x - pad + float(np.sum(peak_x * weights) / np.sum(weights))
         cy = y - pad + float(np.sum(peak_y * weights) / np.sum(weights))
+        if not _on("ptr_dt_center"):
+            mom = cv2.moments(cnt)
+            if mom["m00"] > 1e-6:
+                cx, cy = mom["m10"] / mom["m00"], mom["m01"] / mom["m00"]
 
         # 3b. 最远轮廓点簇平均求针尖
         pts = cnt.reshape(-1, 2).astype(np.float64)
         dists = np.linalg.norm(pts - np.array([cx, cy]), axis=1)
-        top_k = max(3, min(7, len(pts) // 15))
+        top_k = max(3, min(7, len(pts) // 15)) if _on("ptr_tip_cluster") else 1
         far_pts = pts[np.argsort(dists)[-top_k:]]
         tx, ty = float(far_pts[:, 0].mean()), float(far_pts[:, 1].mean())
 
@@ -599,6 +668,14 @@ def detect_and_read_pointers(
     f_low = 0.0
     for idx in range(len(raw_pointers) - 1, -1, -1):
         p = raw_pointers[idx]
+        if not _on("ptr_carry"):
+            # 消融：不做级联进位校正，直接按指针所在扇区向下取整
+            p.digit = int(math.floor(p.raw_value)) % 10
+            residual = abs(p.raw_value - round(p.raw_value))
+            p.carry_residual = round(residual, 3)
+            p.confidence_level = "LOW" if (residual > 0.38 or p.tip_ratio < 1.35) else (
+                "MEDIUM" if (residual > 0.28 or p.tip_ratio < 1.50) else "HIGH")
+            continue
         corrected_digit = int(round(p.raw_value - f_low)) % 10
         p.digit = corrected_digit
         # 计算实测连续值与理论位置 (digit + f_low) 的环形残差（范围 0 ~ 0.5 格）
@@ -641,6 +718,8 @@ def _build_digit_templates(
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\verdana.ttf",
     ]
+    if not _on("digit_multi_font"):
+        font_paths = font_paths[:1]
     templates: Dict[int, List[np.ndarray]] = {d: [] for d in range(10)}
 
     for fp in font_paths:
@@ -668,10 +747,16 @@ def _build_digit_templates(
                     if tw > canvas_w - 2 or th > canvas_h - 2:
                         continue
                     resized = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
-                    tpl = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
-                    ox = (canvas_w - tw) // 2
-                    oy = (canvas_h - th) // 2
-                    tpl[oy:oy + th, ox:ox + tw] = resized
+                    if _on("digit_fixed_canvas"):
+                        tpl = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
+                        ox = (canvas_w - tw) // 2
+                        oy = (canvas_h - th) // 2
+                        tpl[oy:oy + th, ox:ox + tw] = resized
+                    else:
+                        # 消融：模板紧贴字形，不放入统一宽度画布（"1" 会变成极窄模板）
+                        tpl = np.zeros((canvas_h, tw + 2), dtype=np.uint8)
+                        oy = (canvas_h - th) // 2
+                        tpl[oy:oy + th, 1:1 + tw] = resized
                     # 轻微高斯模糊，让模板对实际拍摄的轻微虚焦与笔画粗细差异更宽容
                     tpl = cv2.GaussianBlur(tpl, (3, 3), 0).astype(np.float32)
                     templates[d].append(tpl)
@@ -715,6 +800,8 @@ def recognize_roller_digits(
     g_eq = clahe.apply(gray)
     g_blur = cv2.GaussianBlur(g_eq, (0, 0), 1.2)
     g_sharp = cv2.addWeighted(g_eq, 1.5, g_blur, -0.5, 0)
+    if not _on("digit_local_enhance"):
+        g_sharp = gray
 
     # 2. 裁掉外围凹槽暗边框
     y0, y1 = int(round(rh * 0.16)), int(round(rh * 0.92))
@@ -749,7 +836,9 @@ def recognize_roller_digits(
 
     # 多特征融合权重与判别区修正系数
     w_int, w_gx, w_gy = 0.55, 0.25, 0.20
-    w_discrim = 0.35
+    if not _on("digit_sobel"):
+        w_int, w_gx, w_gy = 1.0, 0.0, 0.0
+    w_discrim = 0.35 if _on("digit_discrim") else 0.0
 
     # 5. 逐个字槽执行“阶段 1 多特征匹配 + 阶段 2 Top-3 判别差异区精比对”
     digit_results: List[DigitResult] = []
@@ -760,7 +849,8 @@ def recognize_roller_digits(
         # 单槽独立分位数拉伸，缓解边缘暗槽对比度偏低的问题
         slot_i = bh_float[:, sx0:sx1].copy()
         sp98 = float(np.percentile(slot_i, 98.5))
-        slot_i = np.clip(slot_i * (255.0 / max(sp98, 30.0)), 0, 255)
+        if _on("digit_slot_stretch"):
+            slot_i = np.clip(slot_i * (255.0 / max(sp98, 30.0)), 0, 255)
         slot_gx = cv2.Sobel(slot_i, cv2.CV_32F, 1, 0, ksize=3)
         slot_gy = cv2.Sobel(slot_i, cv2.CV_32F, 0, 1, ksize=3)
 
